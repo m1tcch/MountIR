@@ -76,7 +76,7 @@ class TestRunFuseMount:
     def test_rejected_option_retries_without_it(self):
         attempts = []
 
-        def fake(cmd, capture=False):
+        def fake(cmd, capture=False, timeout=None):
             attempts.append(cmd)
             if "allow_other" in cmd:
                 raise RuntimeError("fuse: unknown option `allow_other'")

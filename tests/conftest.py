@@ -15,6 +15,16 @@ if str(PROJECT_ROOT) not in sys.path:
 
 
 @pytest.fixture(autouse=True)
+def reset_attach_timeout(monkeypatch):
+    """The attach timeout is process-wide; never let one test set it for the next."""
+    import utils
+    monkeypatch.delenv(utils.ATTACH_TIMEOUT_ENV, raising=False)
+    utils.set_attach_timeout(None)
+    yield
+    utils.set_attach_timeout(None)
+
+
+@pytest.fixture(autouse=True)
 def reset_logger():
     """Reset MountIR logger handlers between tests."""
     logger = logging.getLogger("MountIR")
