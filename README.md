@@ -499,7 +499,7 @@ sudo mountir mount <image|dir|glob> [<more> ...] \
   [-d|--mount-base DIR] [-r|--recursive] [--pattern GLOB] [--force] \
   [-f|--filesystem TYPE] [-o|--offset BYTES] [--vss] \
   [--bde-password PW] [--bde-recovery-key KEY] [--bde-startup-key FILE] \
-  [--case-id ID] [--no-partitions] \
+  [--case-id ID] [--no-partitions] [--attach-timeout SECONDS] \
   [--json-input FILE] [-v] [--json]
 ```
 
@@ -526,6 +526,7 @@ still mount.
 | `--bde-key HEX` | BitLocker full volume encryption key + tweak key, in hex |
 | `--case-id ID` | Case identifier, used in mount-point naming |
 | `--no-partitions` | Mount the container only; skip partition detection |
+| `--attach-timeout SECONDS` | How long attaching each image container (`qemu-nbd`, `ewfmount`, `vhdimount`, ...) may take before that image is given up on (default `$MOUNTIR_ATTACH_TIMEOUT`, else 300). See [Attaching an image times out](#attaching-an-image-times-out) |
 | `--json-input FILE` | Read the mount request from a JSON file (`-` = stdin) |
 | `-v`, `--verbose` | Verbose logging |
 | `--json` | Emit machine-readable JSON to stdout (a single image emits one object; several emit `{"mounts": [...]}`) |
@@ -599,6 +600,11 @@ fallback), detaches the backing loop devices, removes the leftover directories,
 and prunes stale state entries. It refuses to run against system paths like `/`
 or `/mnt` unless you pass `--force`.
 
+It also **reports** any read-only `qemu-nbd --connect` that no tracked mount
+owns — what an interrupted attach leaves behind, holding an NBD device and the
+evidence file open — with the commands to release it. It doesn't stop them
+itself, because another tool may have started them.
+
 ### Check / install dependencies
 
 ```bash
@@ -654,7 +660,7 @@ driven by upstream tools such as Whirlpool:
   "image_path": "/evidence/disk.E01",
   "case_id": "IR-2026-001",
   "mount_base": "/mnt/case001",
-  "mount_options": { "no_partitions": false }
+  "mount_options": { "no_partitions": false, "attach_timeout": 300 }
 }
 ```
 
@@ -720,6 +726,37 @@ entirely.
 ---
 
 ## Troubleshooting & cleanup
+
+### Attaching an image times out
+
+```
+[ERROR] Timed out after 300s attaching srv_C.vhdx to /dev/nbd0 - qemu-nbd was still opening the image
+```
+
+Attaching a container only reads its metadata, so it takes seconds at **any**
+image size. When it takes minutes, the storage under the image is slow or
+blocking. Typical causes are a network share, a blob mount that downloads the
+whole file when it is opened, or a file lock that never returns. Find out which:
+
+```bash
+findmnt -T /path/to/image.vhdx                       # what filesystem is it on?
+time qemu-img info --force-share /path/to/image.vhdx # is opening it slow? (skips the lock)
+```
+
+If `qemu-img info` is quick with `--force-share` but `mountir` still times out,
+file locking on that share is the problem. If both are slow, copy the image to
+local disk and hash the copy, or allow longer:
+
+```bash
+sudo mountir mount --attach-timeout 1800 /path/to/image.vhdx
+sudo MOUNTIR_ATTACH_TIMEOUT=1800 mountir mount /path/to/image.vhdx
+```
+
+A timeout fails only that image: MountIR stops the `qemu-nbd` it started,
+releases the NBD device, removes the image's mount directory and goes on with
+the rest of the batch. If that `qemu-nbd` is stuck in I/O on the storage and
+can't exit yet, the error names its PID. It has already been killed, so it
+exits as soon as the I/O returns and can't attach the device first.
 
 ### "Failed to FUSE-unmount" / unmount leaves things behind
 

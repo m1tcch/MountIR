@@ -31,6 +31,8 @@ from utils import (
     ensure_mount_dir, cleanup_mount_dir, run_command, fuse_unmount,
     find_mounts_under, loop_devices_backing, is_scratch_dir,
     Fore, Style, HAS_COLOR,
+    NbdAttachTimeout, attach_timeout, set_attach_timeout,
+    parse_timeout_seconds, readonly_nbd_connections,
 )
 from detector import (
     ImageType, detect_image_type, find_images_in_dir, is_bundle_image,
@@ -95,6 +97,10 @@ def cmd_mount(args):
         logger.error("MountIR requires root privileges. Run with sudo.")
         sys.exit(1)
 
+    if getattr(args, "attach_timeout", None):
+        set_attach_timeout(args.attach_timeout)
+    logger.debug("Container attach timeout: %ds", attach_timeout())
+
     # Resolve the image list (expands directories and globs).
     images = _collect_images(args)
     if not images:
@@ -109,7 +115,15 @@ def cmd_mount(args):
     json_objects = []
     success = 0
     for image_path in images:
-        outcome = _mount_one_image(image_path, args, state_mgr)
+        try:
+            outcome = _mount_one_image(image_path, args, state_mgr)
+        except Exception as e:
+            # One image must never cost the analyst the rest of the batch.
+            logger.error("Failed to mount %s: %s", image_path.name, e)
+            logger.error("  Anything it left mounted is untracked - release it "
+                         "with 'mountir clean'.")
+            logger.debug("Traceback:", exc_info=True)
+            outcome = None
         if outcome is None:
             continue
         success += 1
@@ -188,7 +202,14 @@ def _mount_one_image(image_path: Path, args, state_mgr: StateManager):
 
     # Mount the container
     logger.info("Mounting container: %s", image_path.name)
-    result = handler.mount(image_path, container_dir)
+    try:
+        result = handler.mount(image_path, container_dir)
+    except NbdAttachTimeout as e:
+        # Already explained and cleaned up by nbd_attach.
+        result = MountResult(success=False, error=str(e))
+    except Exception as e:
+        logger.debug("Traceback:", exc_info=True)
+        result = MountResult(success=False, error=f"unexpected error: {e}")
     if not result.success:
         logger.error("Container mount failed (%s): %s", image_path.name, result.error)
         cleanup_mount_dir(image_mount_dir)
@@ -467,6 +488,11 @@ def _apply_json_input(args):
     opts = data.get("mount_options", {})
     if opts.get("no_partitions"):
         args.no_partitions = True
+    if opts.get("attach_timeout") is not None:
+        try:
+            args.attach_timeout = parse_timeout_seconds(opts["attach_timeout"])
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"mount_options.attach_timeout: {e}") from None
 
 
 def _print_mount_summary(mount_id, image_path, image_type, result,
@@ -988,6 +1014,31 @@ def _loop_sort_key(dev: str):
     return (int(m.group(1)) if m else -1, dev)
 
 
+def _report_untracked_nbd(state_mgr: StateManager) -> int:
+    """Warn about read-only ``qemu-nbd --connect`` processes no mount owns.
+
+    They are what an interrupted or timed-out attach leaves behind, holding an
+    NBD device and the evidence file open. Other tools can run the same command,
+    so they are reported with the commands to release them, never stopped.
+    Returns how many were reported.
+    """
+    tracked = {img.block_device for img in state_mgr.load().mounted_images
+               if img.block_device}
+    # A forked qemu-nbd shares its parent's command line: group by attach.
+    untracked = {}
+    for pid, device, image in readonly_nbd_connections():
+        if device not in tracked:
+            untracked.setdefault((device, image), []).append(str(pid))
+    for (device, image), pids in sorted(untracked.items()):
+        logger.warning(
+            "qemu-nbd PID %s (attaching %s to %s) belongs to no tracked mount - "
+            "likely left by an interrupted or timed-out mount. If no other "
+            "MountIR run is in progress, release it with:  "
+            "sudo kill %s; sudo qemu-nbd --disconnect %s",
+            ",".join(pids), image, device, " ".join(pids), device)
+    return len(untracked)
+
+
 def cmd_clean(args):
     """Scavenge the mount base for orphaned mounts and remove them.
 
@@ -1012,11 +1063,14 @@ def cmd_clean(args):
         if not force:
             sys.exit(1)
 
+    state_mgr = StateManager()
+    # Not scoped to the mount base: an NBD attach that never finished has no
+    # directory under it, which is exactly why it needs reporting.
+    _report_untracked_nbd(state_mgr)
+
     if not base.exists():
         logger.info("Nothing to clean: %s does not exist", base)
         return
-
-    state_mgr = StateManager()
 
     # Gather loop devices to detach -- captured BEFORE unmounting. Unmounting a
     # FUSE container mangles its backing-file path (".../ewf1" -> "/ewf1"), which
@@ -1139,6 +1193,13 @@ def _byte_offset(text: str) -> int:
     return int(match.group(1)) * _OFFSET_UNITS[match.group(2)]
 
 
+def _timeout_seconds(text: str) -> int:
+    try:
+        return parse_timeout_seconds(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser with all subcommands."""
     parser = argparse.ArgumentParser(
@@ -1221,6 +1282,13 @@ def build_parser() -> argparse.ArgumentParser:
     mount_parser.add_argument(
         "--no-partitions", action="store_true",
         help="Mount container only, skip partition detection",
+    )
+    mount_parser.add_argument(
+        "--attach-timeout", type=_timeout_seconds, metavar="SECONDS",
+        help="Seconds to allow for attaching each image container "
+             "(qemu-nbd, ewfmount, vhdimount, ...) before giving up on it "
+             "(default: $MOUNTIR_ATTACH_TIMEOUT or 300). Raise it for images "
+             "on slow network or blob storage",
     )
     mount_parser.add_argument(
         "--json-input", metavar="FILE",

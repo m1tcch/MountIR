@@ -5,7 +5,9 @@ import logging
 import os
 import random
 import re
+import shlex
 import shutil
+import signal
 import string
 import subprocess
 import sys
@@ -337,8 +339,180 @@ def format_bytes(n: int) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Container attach timeout
+# ---------------------------------------------------------------------------
+# Attaching a container (qemu-nbd --connect, ewfmount, vhdimount, ...) only
+# reads metadata, so it normally takes seconds whatever the image size. When it
+# takes minutes, the storage under the image is slow or blocking -- a network
+# share, a blob mount that downloads the whole file on open, or a file lock that
+# never returns. The limit is configurable so such storage can still be used.
+DEFAULT_ATTACH_TIMEOUT = 300
+MAX_ATTACH_TIMEOUT = 7 * 24 * 3600
+ATTACH_TIMEOUT_ENV = "MOUNTIR_ATTACH_TIMEOUT"
+
+_attach_timeout_override: Optional[int] = None
+
+
+def parse_timeout_seconds(text) -> int:
+    """Parse a whole number of seconds in ``1..MAX_ATTACH_TIMEOUT``.
+
+    Raises ValueError for anything else (fractions, negatives, junk).
+    """
+    value = int(str(text).strip())
+    if not 1 <= value <= MAX_ATTACH_TIMEOUT:
+        raise ValueError(
+            f"must be a whole number of seconds from 1 to {MAX_ATTACH_TIMEOUT}")
+    return value
+
+
+def set_attach_timeout(seconds: Optional[int]) -> None:
+    """Set the attach timeout for this run (``None`` restores env/default)."""
+    global _attach_timeout_override
+    _attach_timeout_override = seconds
+
+
+def attach_timeout() -> int:
+    """Seconds a container attach may take: ``--attach-timeout``, then
+    ``$MOUNTIR_ATTACH_TIMEOUT``, then :data:`DEFAULT_ATTACH_TIMEOUT`."""
+    if _attach_timeout_override is not None:
+        return _attach_timeout_override
+    raw = os.environ.get(ATTACH_TIMEOUT_ENV, "").strip()
+    if raw:
+        try:
+            return parse_timeout_seconds(raw)
+        except ValueError as e:
+            logger.warning("Ignoring %s=%r (%s); using %ds",
+                           ATTACH_TIMEOUT_ENV, raw, e, DEFAULT_ATTACH_TIMEOUT)
+    return DEFAULT_ATTACH_TIMEOUT
+
+
+# ---------------------------------------------------------------------------
+# Process helpers
+# ---------------------------------------------------------------------------
+PROC_ROOT = Path("/proc")
+
+
+def _proc_argv(entry: Path) -> List[str]:
+    """Command line of the process at /proc/<pid> ([] if gone or a zombie)."""
+    try:
+        raw = (entry / "cmdline").read_bytes()
+    except OSError:
+        return []
+    args = raw.split(b"\0")
+    if args and args[-1] == b"":
+        args.pop()
+    return [os.fsdecode(a) for a in args]
+
+
+def _proc_entries(proc_root: Path) -> List[Path]:
+    try:
+        return [e for e in proc_root.iterdir() if e.name.isdigit()]
+    except OSError:
+        return []
+
+
+def processes_with_argv(argv: List[str],
+                        proc_root: Path = PROC_ROOT) -> List[int]:
+    """PIDs whose command line is exactly *argv*, this process excluded.
+
+    Matching the whole argv -- device and image path included -- rather than a
+    process name means only the process MountIR itself started is ever found,
+    never an unrelated qemu-nbd elsewhere on the box. A fork keeps its parent's
+    argv, so a daemon child that outlived its parent is found too.
+    """
+    want = [str(a) for a in argv]
+    me = os.getpid()
+    return sorted(
+        int(e.name) for e in _proc_entries(proc_root)
+        if int(e.name) != me and _proc_argv(e) == want
+    )
+
+
+def stop_processes_with_argv(argv: List[str], grace: float = 2.0,
+                             wait: float = 5.0,
+                             proc_root: Path = PROC_ROOT,
+                             ) -> Tuple[List[int], List[int]]:
+    """SIGTERM, then SIGKILL, every process whose command line is *argv*.
+
+    The processes are looked up again before each signal, so a PID recycled in
+    the meantime is never signalled. Returns ``(found, survivors)``: a survivor
+    is blocked in uninterruptible I/O (typically on a hung network filesystem).
+    It has SIGKILL pending, so it will exit as soon as that I/O returns and can
+    run no more of its own code before then.
+    """
+    found = processes_with_argv(argv, proc_root)
+    for sig, delay in ((signal.SIGTERM, grace), (signal.SIGKILL, wait)):
+        live = processes_with_argv(argv, proc_root)
+        if not live:
+            return found, []
+        for pid in live:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+            except PermissionError as e:
+                logger.debug("Cannot signal PID %d: %s", pid, e)
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline:
+            if not processes_with_argv(argv, proc_root):
+                break
+            time.sleep(0.2)
+    return found, processes_with_argv(argv, proc_root)
+
+
+# ---------------------------------------------------------------------------
 # NBD (Network Block Device) helpers
 # ---------------------------------------------------------------------------
+class NbdAttachTimeout(Exception):
+    """``qemu-nbd --connect`` did not finish within the attach timeout.
+
+    By the time this is raised the qemu-nbd it left behind has been stopped and
+    the device released; ``survivors`` lists PIDs that could not be stopped yet
+    because they are blocked in I/O on the image's storage.
+    """
+
+    def __init__(self, image_path: Path, device: str, timeout: int,
+                 survivors: Optional[List[int]] = None):
+        self.image_path = Path(image_path)
+        self.device = device
+        self.timeout = timeout
+        self.survivors = list(survivors or [])
+        super().__init__(
+            f"timed out after {timeout}s attaching {self.image_path.name} to "
+            f"{device} (qemu-nbd was still opening the image)")
+
+
+def readonly_nbd_connections(proc_root: Path = PROC_ROOT,
+                             ) -> List[Tuple[int, str, str]]:
+    """``(pid, device, image)`` for every ``qemu-nbd --connect --read-only``.
+
+    This is the shape of command :func:`nbd_connect` runs. Other tools can run
+    the same shape, so callers should only *report* the ones no tracked mount
+    owns, never stop them.
+    """
+    found = []
+    for entry in _proc_entries(proc_root):
+        argv = _proc_argv(entry)
+        if len(argv) < 3 or Path(argv[0]).name != "qemu-nbd":
+            continue
+        if "--read-only" not in argv:
+            continue
+        device = next((a.split("=", 1)[1] for a in argv[1:]
+                       if a.startswith("--connect=")), "")
+        if device:
+            found.append((int(entry.name), device, argv[-1]))
+    return sorted(found)
+
+
+def nbd_device_in_use(nbd_device: str) -> bool:
+    """True when the kernel reports a non-zero size for *nbd_device*."""
+    size_file = Path(f"/sys/block/{Path(nbd_device).name}/size")
+    try:
+        return int(size_file.read_text().strip()) > 0
+    except (ValueError, OSError):
+        return False
+
+
 def ensure_nbd_module(max_part: int = 16) -> bool:
     """Load the nbd kernel module if not already loaded.
 
@@ -406,8 +580,15 @@ def nbd_attach(image_path: Path, read_only: bool = True,
         return None
 
     for device in candidates:
-        if nbd_connect(image_path, device, read_only=read_only,
-                       format_hint=format_hint):
+        try:
+            connected = nbd_connect(image_path, device, read_only=read_only,
+                                    format_hint=format_hint)
+        except NbdAttachTimeout as e:
+            # A slow image is slow on every device: stop rather than spend
+            # another full timeout per remaining candidate.
+            log_nbd_attach_timeout(e)
+            raise
+        if connected:
             return device
         logger.debug("%s was not available for %s, trying the next device",
                      device, image_path.name)
@@ -421,9 +602,55 @@ def nbd_attach(image_path: Path, read_only: bool = True,
     return None
 
 
+def log_nbd_attach_timeout(e: NbdAttachTimeout) -> None:
+    """Explain an attach timeout with the checks and the knob that fix it."""
+    path = shlex.quote(str(e.image_path))
+    logger.error("Timed out after %ds attaching %s to %s - qemu-nbd was "
+                 "still opening the image", e.timeout, e.image_path.name,
+                 e.device)
+    logger.error(
+        "  Reading the image's metadata should take seconds at any size, so the "
+        "storage under it is slow or blocking (network share, blob/FUSE mount, "
+        "or a file lock). Check with:  findmnt -T %s  and  "
+        "time qemu-img info --force-share %s", path, path)
+    logger.error(
+        "  If the storage is just slow, allow longer with --attach-timeout "
+        "SECONDS (or %s).", ATTACH_TIMEOUT_ENV)
+    if e.survivors:
+        pids = ",".join(str(p) for p in e.survivors)
+        logger.error(
+            "  qemu-nbd PID %s is blocked in I/O on that storage and has not "
+            "exited yet. It has been killed, so it exits when the I/O returns and "
+            "cannot attach %s first. Check it with:  ps -o pid,stat,cmd -p %s",
+            pids, e.device, pids)
+
+
+def _abandon_nbd_attach(cmd: List[str], image_path: Path, nbd_device: str,
+                        timeout: int) -> NbdAttachTimeout:
+    """Stop what a timed-out ``qemu-nbd --connect`` left behind.
+
+    ``qemu-nbd --connect`` forks a daemon that opens the image and attaches the
+    device, and the command only returns once the daemon reports success. The
+    timeout kills the command, not the daemon, so without this the daemon keeps
+    running untracked and may attach the device later. It is found by its exact
+    command line, which it inherited from the command we ran.
+    """
+    found, survivors = stop_processes_with_argv(cmd)
+    if found:
+        logger.debug("Stopped the qemu-nbd left by the timeout (PID %s)",
+                     ",".join(map(str, found)))
+        # Its exit normally tears the device down; make sure. Only when it was
+        # ours: with no process of ours left, an attached device is someone
+        # else's (it was free when we picked it).
+        if nbd_device_in_use(nbd_device):
+            nbd_disconnect(nbd_device)
+    return NbdAttachTimeout(image_path, nbd_device, timeout, survivors)
+
+
 def nbd_connect(image_path: Path, nbd_device: str,
                 read_only: bool = True,
-                format_hint: Optional[str] = None) -> bool:
+                format_hint: Optional[str] = None,
+                timeout: Optional[int] = None) -> bool:
     """Connect an image to an NBD device via qemu-nbd.
 
     Args:
@@ -431,10 +658,14 @@ def nbd_connect(image_path: Path, nbd_device: str,
         nbd_device: Target NBD device (e.g., /dev/nbd0).
         read_only: Mount read-only (default True).
         format_hint: Image format ('vmdk', 'vpc', 'vhdx', 'qcow2').
+        timeout: Seconds to allow (default :func:`attach_timeout`).
 
     Returns True on success. A failure is logged at DEBUG, not ERROR: callers
     such as :func:`nbd_attach` try several devices in turn, and a device another
     process claimed first is an expected miss rather than a problem to report.
+
+    Raises :class:`NbdAttachTimeout` when qemu-nbd does not finish in time,
+    after stopping the daemon it left behind.
     """
     cmd = ["qemu-nbd", f"--connect={nbd_device}"]
     if read_only:
@@ -443,8 +674,11 @@ def nbd_connect(image_path: Path, nbd_device: str,
         cmd.extend(["--format", format_hint])
     cmd.append(str(image_path))
 
+    limit = timeout or attach_timeout()
     try:
-        run_command(cmd, capture=True)
+        run_command(cmd, capture=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        raise _abandon_nbd_attach(cmd, image_path, nbd_device, limit) from None
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
         logger.debug("qemu-nbd connect to %s failed: %s", nbd_device, e)
         return False
@@ -468,10 +702,12 @@ def nbd_connect(image_path: Path, nbd_device: str,
 def nbd_disconnect(nbd_device: str) -> bool:
     """Disconnect an NBD device."""
     try:
-        run_command(["qemu-nbd", "--disconnect", nbd_device], capture=False)
+        run_command(["qemu-nbd", "--disconnect", nbd_device], capture=False,
+                    timeout=60)
         logger.debug("Disconnected NBD device: %s", nbd_device)
         return True
-    except subprocess.CalledProcessError as e:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
+            FileNotFoundError) as e:
         logger.error("Failed to disconnect %s: %s", nbd_device, e)
         return False
 
@@ -561,20 +797,28 @@ FUSE_ACCESS_OPTS = ["-o", "allow_other"]
 
 
 def run_fuse_mount(cmd: List[str], access_opts: List[str],
-                   insert_at: int = 1, capture: bool = False):
+                   insert_at: int = 1, capture: bool = False,
+                   timeout: Optional[int] = None):
     """Run a FUSE mount command with ``allow_other``, retrying without it.
 
     Not every build accepts the option (and a locked-down ``/etc/fuse.conf`` can
     refuse it), so a rejection falls back to the plain command: a mount only root
     can read still beats no mount at all. The retry is logged, not hidden.
+
+    *timeout* defaults to :func:`attach_timeout`. A timeout is re-raised rather
+    than retried: it means the image is slow to open, not that the option was
+    refused, and a retry would only wait the whole timeout again.
     """
+    limit = timeout or attach_timeout()
     with_access = cmd[:insert_at] + access_opts + cmd[insert_at:]
     try:
-        return run_command(with_access, capture=capture)
+        return run_command(with_access, capture=capture, timeout=limit)
+    except subprocess.TimeoutExpired:
+        raise
     except Exception as e:
         logger.debug("FUSE mount with %s failed (%s); retrying without it",
                      " ".join(access_opts), e)
-        return run_command(cmd, capture=capture)
+        return run_command(cmd, capture=capture, timeout=limit)
 
 
 def fuse_unmount(mount_point: Path) -> bool:
